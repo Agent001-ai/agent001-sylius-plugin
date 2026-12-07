@@ -86,3 +86,11 @@ agent001_sylius_ai_assistant:
         read_stuck: 'Nie udało się kontynuować odczytu katalogu produktów. Spróbuj ponownie.'
         product_too_large: 'Produkt jest zbyt duży do synchronizacji. ID: %id%'
         batch_failed: 'Nie udało się przesłać paczki nr %batch% do Agent001. %error%'
+    payload:
+        promotion: 'Promocja: %price% zamiast %regular_price%'
+        named_promotion: 'Promocja %names%: %price% zamiast %regular_price%'
+        lowest_price: 'Najniższa cena z %days% dni przed obniżką: %price%'
+        weight: 'Waga'
+        width: 'Szerokość'
+        height: 'Wysokość'
+        depth: 'Głębokość'

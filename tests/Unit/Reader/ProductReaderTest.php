@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Tests\Agent001\SyliusAiAssistantPlugin\Unit\Reader;
 
+use Agent001\SyliusAiAssistantPlugin\Event\Agent001ProductDataEvent;
 use Agent001\SyliusAiAssistantPlugin\Reader\ProductReader;
+use Agent001\SyliusAiAssistantPlugin\Reader\VariantExtrasReader;
 use Doctrine\Common\Collections\ArrayCollection;
 use Doctrine\ORM\Query;
 use Doctrine\ORM\QueryBuilder;
@@ -12,14 +14,19 @@ use Liip\ImagineBundle\Exception\Imagine\Filter\NonExistingFilterException;
 use Liip\ImagineBundle\Imagine\Cache\CacheManager;
 use PHPUnit\Framework\TestCase;
 use Sylius\Bundle\CoreBundle\Doctrine\ORM\ProductRepository;
+use Sylius\Bundle\MoneyBundle\Formatter\MoneyFormatterInterface;
+use Sylius\Component\Core\Calculator\ProductVariantPricesCalculatorInterface;
 use Sylius\Component\Core\Model\ChannelInterface;
 use Sylius\Component\Core\Model\ChannelPricingInterface;
 use Sylius\Component\Core\Model\ProductImageInterface;
 use Sylius\Component\Core\Model\ProductInterface;
 use Sylius\Component\Core\Model\ProductVariantInterface;
 use Sylius\Component\Core\Model\TaxonInterface;
+use Sylius\Component\Currency\Model\CurrencyInterface;
 use Sylius\Component\Locale\Model\LocaleInterface;
+use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Component\Translation\IdentityTranslator;
 
 final class ProductReaderTest extends TestCase
 {
@@ -242,6 +249,115 @@ final class ProductReaderTest extends TestCase
 
         $this->reader($this->productWithImages(['ab/shirt.jpg']), $cacheManager)
             ->readOne(1, $this->createMock(ChannelInterface::class), 'https://shop.test');
+    }
+
+    public function testVariationsCarryDiscountsAndCustomFieldsAndPassThroughTheDataEvent(): void
+    {
+        $dispatcher = new EventDispatcher();
+        $sources = [];
+        $dispatcher->addListener(
+            Agent001ProductDataEvent::class,
+            static function (Agent001ProductDataEvent $event) use (&$sources): void {
+                $sources[] = $event->isVariant() ? 'variant' : 'product';
+                $data = $event->getData();
+                $data['custom_fields'][] = ['name' => 'Material', 'values' => ['Cotton']];
+                $event->setData($data);
+            },
+        );
+
+        $data = $this->extrasReader(simple: false, dispatcher: $dispatcher)
+            ->readOne(1, $this->pricedChannel(), 'https://shop.test');
+
+        $this->assertNotNull($data);
+        $this->assertSame(['variant', 'product'], $sources);
+        $this->assertSame(['agent001_sylius_ai_assistant.payload.promotion'], $data['variations'][0]['discounts']);
+        $this->assertSame([
+            ['name' => 'agent001_sylius_ai_assistant.payload.weight', 'values' => ['2.5']],
+            ['name' => 'Material', 'values' => ['Cotton']],
+        ], $data['variations'][0]['custom_fields']);
+        $this->assertArrayNotHasKey('discounts', $data);
+        $this->assertSame([['name' => 'Material', 'values' => ['Cotton']]], $data['custom_fields']);
+    }
+
+    public function testASimpleProductCarriesTheExtrasOfItsVariant(): void
+    {
+        $data = $this->extrasReader(simple: true)->readOne(1, $this->pricedChannel(), 'https://shop.test');
+
+        $this->assertNotNull($data);
+        $this->assertSame([], $data['variations']);
+        $this->assertSame(['agent001_sylius_ai_assistant.payload.promotion'], $data['discounts']);
+        $this->assertSame(
+            [['name' => 'agent001_sylius_ai_assistant.payload.weight', 'values' => ['2.5']]],
+            $data['custom_fields'],
+        );
+    }
+
+    public function testDataWithoutAnIdReturnedByAListenerIsIgnored(): void
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(
+            Agent001ProductDataEvent::class,
+            static fn (Agent001ProductDataEvent $event) => $event->setData(['title' => 'Broken']),
+        );
+
+        $data = $this->extrasReader(simple: false, dispatcher: $dispatcher)
+            ->readOne(1, $this->pricedChannel(), 'https://shop.test');
+
+        $this->assertNotNull($data);
+        $this->assertSame(1, $data['id']);
+        $this->assertSame(10, $data['variations'][0]['id']);
+    }
+
+    private function pricedChannel(): ChannelInterface
+    {
+        $currency = $this->createMock(CurrencyInterface::class);
+        $currency->method('getCode')->willReturn('USD');
+        $channel = $this->createMock(ChannelInterface::class);
+        $channel->method('getBaseCurrency')->willReturn($currency);
+
+        return $channel;
+    }
+
+    private function extrasReader(bool $simple, ?EventDispatcher $dispatcher = null): ProductReader
+    {
+        $pricing = $this->createMock(ChannelPricingInterface::class);
+        $pricing->method('getPrice')->willReturn(4600);
+        $pricing->method('getOriginalPrice')->willReturn(5000);
+        $pricing->method('getAppliedPromotions')->willReturn(new ArrayCollection([]));
+
+        $variant = $this->createMock(ProductVariantInterface::class);
+        $variant->method('getId')->willReturn(10);
+        $variant->method('getCode')->willReturn('VAR-010');
+        $variant->method('isEnabled')->willReturn(true);
+        $variant->method('isTracked')->willReturn(false);
+        $variant->method('getWeight')->willReturn(2.5);
+        $variant->method('getOptionValues')->willReturn(new ArrayCollection([]));
+        $variant->method('getChannelPricingForChannel')->willReturn($pricing);
+
+        $product = $this->createMock(ProductInterface::class);
+        $product->method('getId')->willReturn(1);
+        $product->method('isEnabled')->willReturn(true);
+        $product->method('hasChannel')->willReturn(true);
+        $product->method('isSimple')->willReturn($simple);
+        $product->method('getTaxons')->willReturn(new ArrayCollection([]));
+        $product->method('getImages')->willReturn(new ArrayCollection([]));
+        $product->method('getVariants')->willReturn(new ArrayCollection([$variant]));
+        $product->method('getAttributesByLocale')->willReturn(new ArrayCollection([]));
+
+        $productRepository = $this->createMock(ProductRepository::class);
+        $productRepository->method('find')->willReturn($product);
+
+        return new ProductReader(
+            $productRepository,
+            $this->createMock(UrlGeneratorInterface::class),
+            $this->createMock(CacheManager::class),
+            new VariantExtrasReader(
+                translator: new IdentityTranslator(),
+                moneyFormatter: $this->createMock(MoneyFormatterInterface::class),
+                pricesCalculator: $this->createMock(ProductVariantPricesCalculatorInterface::class),
+            ),
+            $dispatcher,
+        );
     }
 
     private function reader(ProductRepository $productRepository, ?CacheManager $cacheManager = null): ProductReader

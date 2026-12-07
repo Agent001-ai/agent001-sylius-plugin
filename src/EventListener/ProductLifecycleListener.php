@@ -5,10 +5,10 @@ declare(strict_types=1);
 namespace Agent001\SyliusAiAssistantPlugin\EventListener;
 
 use Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage;
+use Agent001\SyliusAiAssistantPlugin\Sync\SyncScheduler;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Events;
-use Psr\Log\LoggerInterface;
 use Sylius\Component\Core\Model\ChannelPricingInterface;
 use Sylius\Component\Core\Model\ProductImageInterface;
 use Sylius\Component\Core\Model\ProductInterface;
@@ -16,20 +16,11 @@ use Sylius\Component\Core\Model\ProductTaxonInterface;
 use Sylius\Component\Core\Model\ProductVariantInterface;
 use Sylius\Component\Product\Model\ProductTranslationInterface;
 use Sylius\Component\Product\Model\ProductVariantTranslationInterface;
-use Symfony\Component\Console\ConsoleEvents;
-use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
-use Symfony\Component\HttpKernel\KernelEvents;
-use Symfony\Component\Messenger\Event\WorkerMessageFailedEvent;
-use Symfony\Component\Messenger\Event\WorkerMessageHandledEvent;
-use Symfony\Component\Messenger\Exception\ExceptionInterface as MessengerException;
-use Symfony\Component\Messenger\MessageBusInterface;
+use Sylius\Component\Taxonomy\Model\TaxonInterface;
+use Sylius\Component\Taxonomy\Model\TaxonTranslationInterface;
 
 #[AsDoctrineListener(event: Events::onFlush)]
 #[AsDoctrineListener(event: Events::postFlush)]
-#[AsEventListener(event: KernelEvents::TERMINATE, method: 'dispatchPending')]
-#[AsEventListener(event: ConsoleEvents::TERMINATE, method: 'dispatchPending')]
-#[AsEventListener(event: WorkerMessageHandledEvent::class, method: 'dispatchPending')]
-#[AsEventListener(event: WorkerMessageFailedEvent::class, method: 'dispatchPending')]
 final class ProductLifecycleListener
 {
     /** @var \SplObjectStorage<ProductInterface, null> */
@@ -38,12 +29,10 @@ final class ProductLifecycleListener
     /** @var array<int, true> */
     private array $deleted = [];
 
-    /** @var array<int, SyncProductMessage> */
-    private array $pending = [];
+    private bool $taxonsChanged = false;
 
     public function __construct(
-        private readonly MessageBusInterface $messageBus,
-        private readonly LoggerInterface $logger,
+        private readonly SyncScheduler $scheduler,
     ) {
         $this->changed = new \SplObjectStorage();
     }
@@ -52,6 +41,7 @@ final class ProductLifecycleListener
     {
         $this->changed = new \SplObjectStorage();
         $this->deleted = [];
+        $this->taxonsChanged = false;
         $unitOfWork = $args->getObjectManager()->getUnitOfWork();
 
         foreach ($unitOfWork->getScheduledEntityDeletions() as $entity) {
@@ -83,39 +73,28 @@ final class ProductLifecycleListener
     public function postFlush(): void
     {
         foreach (array_keys($this->deleted) as $productId) {
-            $this->pending[$productId] = new SyncProductMessage($productId, SyncProductMessage::OP_DELETE);
+            $this->scheduler->queueProduct(productId: $productId, operation: SyncProductMessage::OP_DELETE);
         }
         foreach ($this->changed as $product) {
-            $productId = (int) $product->getId();
-            if ($productId > 0) {
-                $this->pending[$productId] ??= new SyncProductMessage($productId, SyncProductMessage::OP_UPSERT);
-            }
+            $this->scheduler->queueProduct(productId: (int) $product->getId());
+        }
+        if ($this->taxonsChanged) {
+            $this->scheduler->requestFullSync();
         }
 
         $this->changed = new \SplObjectStorage();
         $this->deleted = [];
-    }
-
-    public function dispatchPending(): void
-    {
-        $messages = $this->pending;
-        $this->pending = [];
-
-        foreach ($messages as $message) {
-            try {
-                $this->messageBus->dispatch($message);
-            } catch (MessengerException $exception) {
-                $this->logger->error('Agent001 product sync failed, the nightly sync resends it.', [
-                    'product_id' => $message->productId,
-                    'operation' => $message->operation,
-                    'exception' => $exception,
-                ]);
-            }
-        }
+        $this->taxonsChanged = false;
     }
 
     private function collect(?object $entity): void
     {
+        if ($entity instanceof TaxonInterface || $entity instanceof TaxonTranslationInterface) {
+            $this->taxonsChanged = true;
+
+            return;
+        }
+
         $product = $this->product($entity);
         if ($product instanceof ProductInterface) {
             $this->changed->attach($product);

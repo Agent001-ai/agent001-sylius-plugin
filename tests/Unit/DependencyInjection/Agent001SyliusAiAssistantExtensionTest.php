@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Tests\Agent001\SyliusAiAssistantPlugin\Unit\DependencyInjection;
 
 use Agent001\SyliusAiAssistantPlugin\DependencyInjection\Agent001SyliusAiAssistantExtension;
+use Agent001\SyliusAiAssistantPlugin\Message\CheckSyncSessionMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage;
 use Doctrine\Bundle\MigrationsBundle\DependencyInjection\DoctrineMigrationsExtension;
 use Doctrine\Migrations\AbstractMigration;
 use PHPUnit\Framework\TestCase;
@@ -36,6 +40,31 @@ final class Agent001SyliusAiAssistantExtensionTest extends TestCase
             $this->assertNull($limiter['lock_factory']);
         }
         $this->assertArrayHasKey(Agent001SyliusAiAssistantExtension::COMMAND_BUS, $framework['messenger']['buses']);
+        $this->assertSame(
+            '%env(AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN)%',
+            $framework['messenger']['transports'][Agent001SyliusAiAssistantExtension::TRANSPORT]['dsn'],
+        );
+        $this->assertSame(
+            Agent001SyliusAiAssistantExtension::FAILED_TRANSPORT,
+            $framework['messenger']['transports'][Agent001SyliusAiAssistantExtension::TRANSPORT]['failure_transport'],
+        );
+        $this->assertSame(
+            [
+                SyncProductMessage::class,
+                SyncCatalogMessage::class,
+                RefreshCatalogMessage::class,
+                CheckSyncSessionMessage::class,
+            ],
+            array_keys($framework['messenger']['routing']),
+        );
+        $this->assertSame(
+            ['agent001_sylius_ai_assistant'],
+            array_unique(array_values($framework['messenger']['routing'])),
+        );
+        $this->assertSame(
+            'doctrine://default?queue_name=agent001_sylius_ai_assistant',
+            $container->getParameterBag()->all()['env(AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN)'],
+        );
 
         $hooks = array_merge_recursive(...$container->getExtensionConfig('sylius_twig_hooks'))['hooks'];
         $this->assertSame(
@@ -45,6 +74,24 @@ final class Agent001SyliusAiAssistantExtensionTest extends TestCase
         $this->assertSame(
             '@Agent001SyliusAiAssistantPlugin/shop/widget.html.twig',
             $hooks['sylius_shop.base#javascripts']['agent001_sylius_ai_assistant_chat_widget']['template'],
+        );
+    }
+
+    public function testAnApplicationDefaultOfTheTransportIsKept(): void
+    {
+        $container = new ContainerBuilder();
+        $container->registerExtension(new FrameworkExtension());
+        $container->setParameter('env(AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN)', 'redis://localhost/agent001');
+
+        (new Agent001SyliusAiAssistantExtension())->prepend($container);
+
+        $this->assertSame(
+            'redis://localhost/agent001',
+            $container->getParameterBag()->all()['env(AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN)'],
+        );
+        $this->assertSame(
+            'doctrine://default?queue_name=agent001_sylius_ai_assistant_failed',
+            $container->getParameterBag()->all()['env(AGENT001_SYLIUS_AI_ASSISTANT_FAILED_TRANSPORT_DSN)'],
         );
     }
 

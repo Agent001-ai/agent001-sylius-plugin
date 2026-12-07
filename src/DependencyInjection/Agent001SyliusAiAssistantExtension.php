@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Agent001\SyliusAiAssistantPlugin\DependencyInjection;
 
+use Agent001\SyliusAiAssistantPlugin\Message\CheckSyncSessionMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage;
 use Sylius\Bundle\CoreBundle\DependencyInjection\PrependDoctrineMigrationsTrait;
 use Symfony\Component\Config\FileLocator;
 use Symfony\Component\Config\Resource\FileResource;
@@ -18,6 +22,14 @@ final class Agent001SyliusAiAssistantExtension extends Extension implements Prep
     use PrependDoctrineMigrationsTrait;
 
     public const COMMAND_BUS = 'agent001_sylius_ai_assistant.command_bus';
+
+    public const TRANSPORT = 'agent001_sylius_ai_assistant';
+
+    public const FAILED_TRANSPORT = 'agent001_sylius_ai_assistant_failed';
+
+    private const TRANSPORT_DSN = 'AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN';
+
+    private const FAILED_TRANSPORT_DSN = 'AGENT001_SYLIUS_AI_ASSISTANT_FAILED_TRANSPORT_DSN';
 
     public function load(array $configs, ContainerBuilder $container): void
     {
@@ -108,10 +120,41 @@ final class Agent001SyliusAiAssistantExtension extends Extension implements Prep
 
     private function prependMessenger(ContainerBuilder $container): void
     {
+        $defaults = [
+            self::TRANSPORT_DSN => 'doctrine://default?queue_name=' . self::TRANSPORT,
+            self::FAILED_TRANSPORT_DSN => 'doctrine://default?queue_name=' . self::FAILED_TRANSPORT,
+        ];
+        foreach ($defaults as $variable => $dsn) {
+            if (!$container->hasParameter(sprintf('env(%s)', $variable))) {
+                $container->setParameter(sprintf('env(%s)', $variable), $dsn);
+            }
+        }
+
         $container->prependExtensionConfig('framework', [
             'messenger' => [
                 'buses' => [
                     self::COMMAND_BUS => [],
+                ],
+                'transports' => [
+                    self::TRANSPORT => [
+                        'dsn' => sprintf('%%env(%s)%%', self::TRANSPORT_DSN),
+                        'failure_transport' => self::FAILED_TRANSPORT,
+                        'retry_strategy' => [
+                            'max_retries' => 5,
+                            'delay' => 30000,
+                            'multiplier' => 2,
+                            'max_delay' => 3600000,
+                        ],
+                    ],
+                    self::FAILED_TRANSPORT => [
+                        'dsn' => sprintf('%%env(%s)%%', self::FAILED_TRANSPORT_DSN),
+                    ],
+                ],
+                'routing' => [
+                    SyncProductMessage::class => self::TRANSPORT,
+                    SyncCatalogMessage::class => self::TRANSPORT,
+                    RefreshCatalogMessage::class => self::TRANSPORT,
+                    CheckSyncSessionMessage::class => self::TRANSPORT,
                 ],
             ],
         ]);

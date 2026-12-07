@@ -12,7 +12,10 @@ Official **Agent001** AI customer-support chat and catalog synchronization plugi
 - **Agent per channel**: Assign one agent to each channel or leave it without an agent. An agent can serve only one channel. Choosing an agent opens the channel catalog, sends all channel hostnames as store hosts and adds the channel domain to the agent's allowed widget origins. Setting *No agent* removes the channel catalog from Agent001.
 - **Taxon filter per channel**: The list shows taxons under the channel menu taxon. Selecting all taxons means no filter, so new taxons are included automatically.
 - **Full catalog batch ingestion**: `POST /api/v1/ingest` per channel, with the channel locale, prices (`ChannelPricing`), base currency and URLs on the channel hostname. Taxons and product options are sent as store context, the batch is split when it exceeds 8 MB, catalogs above 50 000 products are rejected, and the plugin follows the indexing session until the backend reports it finished. Out-of-stock products and variants, and products not assigned to the channel, are not sent.
-- **Real-time catalog sync**: Product and variant changes are sent to every channel with an agent (`PUT|DELETE /api/v1/ingest/products/{id}`) through **Symfony Messenger**. A product removed from a channel is deleted from that channel catalog.
+- **Real-time catalog sync**: Product and variant changes are sent to every channel with an agent (`PUT|DELETE /api/v1/ingest/products/{id}`) through **Symfony Messenger**. A product removed from a channel is deleted from that channel catalog. The plugin ships its own Doctrine queue, so no request of the admin panel, the API or the checkout waits for Agent001.
+- **Prices and promotions kept current**: Channel prices and variants changed anywhere (admin panel, API Platform, imports), catalog promotions starting, ending or being recalculated by Sylius, and stock changes on orders send the affected products. Taxon changes and mass changes (more than 50 products at once) queue one delayed full synchronization per channel instead.
+- **Promotions and dimensions in the payload**: Variants and simple products carry `discounts` (the catalog promotion with the price before and after it, and the lowest price before the discount when the channel shows it) formatted in the channel currency and language, and `custom_fields` with weight, width, height and depth.
+- **Extension point**: `Agent001ProductDataEvent` lets your code change the product and variant data before it is sent.
 - **Storefront chat widget**: Injected through **Twig Hooks** for the current channel. It appears after the first synchronization of the channel finishes and while the agent is enabled.
 - **Privacy-safe order status lookup**: REST API at `/agent001/v1/orders/{order_number}` called by the widget and by the Agent001 backend. Send the email in a JSON `POST` body (`{"email": "..."}`); `GET ?email=` is still accepted.
   - Requires the customer's checkout email matching the order.
@@ -95,26 +98,23 @@ The settings page loads its script and stylesheet from `public/bundles/agent001s
 bin/console assets:install
 ```
 
-### 6. Configure Messenger
+### 6. Run the Messenger worker
 
-Route the plugin messages to an async transport that supports delayed messages (Doctrine, Redis or AMQP, for example the `main` transport of Sylius-Standard) in `config/packages/messenger.yaml`:
-
-```yaml
-framework:
-    messenger:
-        routing:
-            Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage: main
-            Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage: main
-            Agent001\SyliusAiAssistantPlugin\Message\CheckSyncSessionMessage: main
-```
-
-Run a worker for this transport permanently (for example with Supervisor or systemd):
+The plugin registers its own Messenger transport, `agent001_sylius_ai_assistant` (Doctrine, table `messenger_messages`, queue `agent001_sylius_ai_assistant`), with a failure transport `agent001_sylius_ai_assistant_failed`, and routes its messages there. Create the table if your application does not use the Doctrine transport yet:
 
 ```bash
-bin/console messenger:consume main
+bin/console messenger:setup-transports agent001_sylius_ai_assistant
 ```
 
-Do not skip this step. Without the routing every change of a product or its stock, also when a customer places an order, calls Agent001 during the request, and the full synchronization started in the admin panel runs inside the admin request. The end of the catalog indexing is then not detected automatically either: the widget appears only after the next nightly synchronization or after the admin panel is opened.
+Run a worker for the transport permanently (for example with Supervisor or systemd), next to the Sylius `main` worker, which recalculates catalog promotions:
+
+```bash
+bin/console messenger:consume agent001_sylius_ai_assistant
+```
+
+Do not skip this step. Without a worker product changes and full synchronizations wait in the queue, and the widget of a new channel does not appear.
+
+To use another transport (Redis, AMQP), set `AGENT001_SYLIUS_AI_ASSISTANT_TRANSPORT_DSN` and `AGENT001_SYLIUS_AI_ASSISTANT_FAILED_TRANSPORT_DSN`, or route the `Agent001\SyliusAiAssistantPlugin\Message\*` classes to your own transport in `framework.messenger.routing`; your routing replaces the plugin routing of that class. The transport must support delayed messages. Setting the DSN to `sync://` sends everything inside the request again and is not recommended.
 
 ---
 
@@ -185,15 +185,32 @@ Allowed origins receive `Access-Control-Allow-Origin` with the request origin, t
 
 ## Messenger and CLI
 
-Product changes, agent assignment and the **Synchronize catalog** button dispatch `Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage` and `Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage`.
+Product changes, agent assignment and the **Synchronize catalog** button dispatch `Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage` and `Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage`. Taxon changes and mass changes dispatch `Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage`.
 
 Product changes are detected on Doctrine flush, so changes made through the admin panel, the API, imports and custom code are all synchronized. A change of a product, its translations, variants, channel prices, images or taxons (including stock updates on orders) dispatches one `SyncProductMessage` per product; removing a product sends it as a deletion. Changes are collected over all flushes of a request, console command or handled worker message and dispatched once at its end (`kernel.terminate`, `console.terminate`, worker message handled or failed), so a product saved several times is sent only once. If the process dies after the flush but before that end (fatal error, out of memory, kill, timeout), the change is not sent until the nightly synchronization.
+
+| Change | Result |
+|---|---|
+| Product, its translations, variants, channel prices, images or taxon assignments created, changed or removed (admin panel, API Platform, imports, custom code) | the product |
+| Stock changed by an order (checkout, cancellation) | the products of the changed variants |
+| Catalog promotion started, ended, changed or removed (Sylius recalculates the channel prices in its `main` worker) | the products whose prices changed |
+| More than 50 products changed in one request, command or worker message | one full synchronization per channel instead of product messages; deletions are still sent one by one |
+| Taxon or taxon translation created, changed or removed | one full synchronization per channel |
+
+A requested full synchronization (`RefreshCatalogMessage`) is queued with a 60 second delay for every channel with an agent and a finished first synchronization. While one waits in the queue or is being retried, the next requests do not queue another one (the pending flag lives in `cache.app` for up to 2 hours). When it finds a full synchronization of the channel already running, it fails with `CatalogSyncLockedException` and the transport retries it (5 times, after 30 s, doubled each time); after the last retry it lands in `agent001_sylius_ai_assistant_failed` and the nightly synchronization covers the change. A product message that fails with a network error, HTTP 5xx, 408 or 429 is retried the same way; other 4xx responses are logged and not retried.
+
+Inspect and retry failed messages with:
+
+```bash
+bin/console messenger:failed:show --transport=agent001_sylius_ai_assistant_failed --stats
+bin/console messenger:failed:retry --transport=agent001_sylius_ai_assistant_failed
+```
 
 After the last batch of a full synchronization the backend indexes the catalog. The worker follows the indexing session with `Agent001\SyliusAiAssistantPlugin\Message\CheckSyncSessionMessage`, dispatched with a 5 second delay until the session succeeds, fails or times out after 2 hours, so the widget appears without visiting the admin panel. The check is dispatched only when the message is routed to an async transport; otherwise the status is refreshed by the admin panel and by `agent001:sync`.
 
 The plugin registers its own message bus, `agent001_sylius_ai_assistant.command_bus`, and dispatches and handles its messages only there. The bus has no `doctrine_transaction` middleware (unlike `sylius.command_bus`), so the synchronization progress shown in the admin panel is saved while the catalog is being sent. No configuration of the bus is needed.
 
-The routing of the messages to an async transport is described in [Installation, step 6](#6-configure-messenger). A product message that fails while it is handled synchronously is logged as an error with the product ID and does not break saving the product; the nightly synchronization sends the change.
+The transport and the worker are described in [Installation, step 6](#6-run-the-messenger-worker). A product message that fails while it is handled synchronously is logged as an error with the product ID and does not break saving the product; the nightly synchronization sends the change.
 
 The catalog should also be synchronized once a day to pick up changes that bypass Doctrine flush (direct SQL, bulk DQL updates). Schedule the command every hour:
 
@@ -210,20 +227,59 @@ bin/console agent001:sync --channel=FASHION_WEB
 
 ---
 
+## Extending the product data
+
+`Agent001\SyliusAiAssistantPlugin\Event\Agent001ProductDataEvent` is dispatched for every variant and then for its product before they are sent. `getData()` returns the payload, `getSource()` the `ProductInterface` or `ProductVariantInterface`, `getChannel()` the synchronized channel and `isVariant()` tells which one it is. Data returned without `id` is ignored.
+
+```php
+use Agent001\SyliusAiAssistantPlugin\Event\Agent001ProductDataEvent;
+use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
+
+#[AsEventListener]
+final class MaterialListener
+{
+    public function __invoke(Agent001ProductDataEvent $event): void
+    {
+        if (!$event->isVariant()) {
+            return;
+        }
+
+        $data = $event->getData();
+        $data['custom_fields'][] = ['name' => 'Material', 'values' => ['Cotton']];
+        $data['discounts'][] = 'Quantity prices: 1-19: $46.00, 20+: $42.50';
+        $event->setData($data);
+    }
+}
+```
+
+Agent001 accepts up to 10 `discounts` of 500 characters and up to 100 `custom_fields` with names of 191 characters and 20 values of 2000 characters. Send plain text without HTML.
+
+---
+
+## Upgrading to 1.1.0
+
+1. `composer update agent001/sylius-ai-assistant-plugin`. No new Composer dependency and no new migration.
+2. The plugin now routes its messages to its own `agent001_sylius_ai_assistant` transport. If you followed the 1.0.0 README and routed `Agent001\SyliusAiAssistantPlugin\Message\*` to `main`, either remove that routing (recommended, the plugin transport has retries and its own failure transport) or keep it and add `Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage` to it. Let the `main` worker finish the plugin messages already queued there.
+3. Run `bin/console messenger:setup-transports agent001_sylius_ai_assistant` if the `messenger_messages` table does not exist, clear the cache and start the worker `bin/console messenger:consume agent001_sylius_ai_assistant` (see [Installation, step 6](#6-run-the-messenger-worker)).
+4. Classes implementing or decorating `ProductReaderInterface` keep working; `ProductReader` takes two new optional constructor arguments.
+
+---
+
 ## Uninstall
 
 1. Disconnect the store: in the admin panel open **Configuration → Agent001 Assistant** and click **Disconnect store**. The plugin ends the integration at Agent001 and removes the API key and the channel settings, so the widget disappears. From now on the queued plugin messages are processed without calling Agent001.
 2. Remove the cron entry running `bin/console agent001:sync --due`.
-3. Remove the routing of the plugin messages (`Agent001\SyliusAiAssistantPlugin\Message\*`) from the Messenger configuration and deploy it, so no new plugin message is queued. Keep the worker running until the queued plugin messages are processed. `bin/console messenger:stats` counts all messages of the transport, including the Sylius ones, so with the Doctrine transport check the plugin messages directly (`default` is the queue of the Sylius `main` transport); the query returns `0` when none is left:
+3. Keep the `agent001_sylius_ai_assistant` worker running until the queued plugin messages are processed (`bin/console messenger:stats agent001_sylius_ai_assistant` shows `0`), then stop it. If you routed the plugin messages to another transport, remove that routing first and check the plugin messages directly; with the Doctrine transport the query returns `0` when none is left:
 
     ```bash
-    bin/console dbal:run-sql "SELECT COUNT(*) FROM messenger_messages WHERE queue_name = 'default' AND body LIKE '%Agent001%'"
+    bin/console dbal:run-sql "SELECT COUNT(*) FROM messenger_messages WHERE body LIKE '%Agent001%' AND queue_name NOT LIKE '%failed'"
     ```
 
-    Then remove the plugin messages from the failure transport of the transport they were routed to. Sylius-Standard defines no global `failure_transport`; its `main` transport uses `main_failed`, so pass it with `--transport`. `--stats` shows the message count by class, `--class-filter` lists the messages of one plugin class (repeat it for `SyncCatalogMessage` and `CheckSyncSessionMessage`), and `messenger:failed:remove` takes their IDs:
+    Then remove the plugin messages from the failure transport. With the plugin transport remove all of them; with your own transport pass its failure transport (for example `main_failed`) and remove the plugin classes found with `--stats` and `--class-filter`:
 
     ```bash
-    bin/console messenger:failed:show --transport=main_failed --stats
+    bin/console messenger:failed:show --transport=agent001_sylius_ai_assistant_failed --stats
+    bin/console messenger:failed:remove --all --transport=agent001_sylius_ai_assistant_failed --force
     bin/console messenger:failed:show --transport=main_failed --class-filter='Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage'
     bin/console messenger:failed:remove <id> [<id>...] --transport=main_failed --force
     ```

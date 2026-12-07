@@ -28,6 +28,8 @@ final class Synchronizer
 
     public const INDEXING_TIMEOUT_SECONDS = 7200;
 
+    public const ALREADY_RUNNING = self::MESSAGE . 'already_running';
+
     private const CHECK_PREFIX = 'agent001_sylius_ai_assistant_sync_checked_';
 
     private const MESSAGE = 'agent001_sylius_ai_assistant.sync.';

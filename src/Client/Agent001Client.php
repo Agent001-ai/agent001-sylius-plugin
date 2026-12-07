@@ -11,7 +11,7 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 final class Agent001Client implements Agent001ClientInterface
 {
-    public const VERSION = '1.0.0';
+    public const VERSION = '1.1.0';
 
     public const PLATFORM = 'sylius';
 

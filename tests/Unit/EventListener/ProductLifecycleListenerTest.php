@@ -8,16 +8,19 @@ use Agent001\SyliusAiAssistantPlugin\Channel\StoreChannels;
 use Agent001\SyliusAiAssistantPlugin\Client\Agent001Client;
 use Agent001\SyliusAiAssistantPlugin\Entity\Agent001Setting;
 use Agent001\SyliusAiAssistantPlugin\EventListener\ProductLifecycleListener;
+use Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage;
 use Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage;
 use Agent001\SyliusAiAssistantPlugin\MessageHandler\SyncProductMessageHandler;
 use Agent001\SyliusAiAssistantPlugin\Reader\ProductReaderInterface;
 use Agent001\SyliusAiAssistantPlugin\Repository\Agent001ConnectionRepository;
 use Agent001\SyliusAiAssistantPlugin\Repository\Agent001SettingRepository;
+use Agent001\SyliusAiAssistantPlugin\Sync\SyncScheduler;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\PersistentCollection;
 use Doctrine\ORM\UnitOfWork;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Psr\Log\LogLevel;
 use Psr\Log\NullLogger;
 use Sylius\Component\Channel\Repository\ChannelRepositoryInterface;
@@ -27,6 +30,8 @@ use Sylius\Component\Core\Model\Product;
 use Sylius\Component\Core\Model\ProductTranslation;
 use Sylius\Component\Core\Model\ProductVariant;
 use Sylius\Component\Core\Model\Taxon;
+use Sylius\Component\Taxonomy\Model\TaxonTranslation;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\DependencyInjection\ServiceLocator;
 use Symfony\Component\ErrorHandler\BufferingLogger;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -47,16 +52,20 @@ final class ProductLifecycleListenerTest extends TestCase
 
     private ProductLifecycleListener $listener;
 
+    private SyncScheduler $scheduler;
+
     protected function setUp(): void
     {
         $this->dispatched = [];
         $bus = $this->createMock(MessageBusInterface::class);
         $bus->method('dispatch')->willReturnCallback(function (object $message): Envelope {
-            $this->dispatched[] = $message;
+            $envelope = Envelope::wrap($message);
+            $this->dispatched[] = $envelope->getMessage();
 
-            return new Envelope($message);
+            return $envelope;
         });
-        $this->listener = new ProductLifecycleListener($bus, new NullLogger());
+        $this->scheduler = $this->scheduler($bus);
+        $this->listener = new ProductLifecycleListener(scheduler: $this->scheduler);
     }
 
     public function testANewProductIsUpsertedWithTheIdAssignedDuringTheFlush(): void
@@ -119,9 +128,16 @@ final class ProductLifecycleListenerTest extends TestCase
 
     public function testUnrelatedChangesDispatchNothing(): void
     {
-        $this->flush(insertions: [new Taxon()], updates: [new ChannelPricing()]);
+        $this->flush(insertions: [new Channel()], updates: [new ChannelPricing()]);
 
         $this->assertSame([], $this->sent());
+    }
+
+    public function testTaxonChangesQueueOneDelayedFullSyncPerConnectedChannel(): void
+    {
+        $this->flush(insertions: [new Taxon()], updates: [new TaxonTranslation()], deletions: [new Taxon()]);
+
+        $this->assertEquals([new RefreshCatalogMessage('WEB')], $this->sent());
     }
 
     public function testAFailedSynchronousSyncIsLoggedInsteadOfBreakingTheFlush(): void
@@ -133,12 +149,13 @@ final class ProductLifecycleListenerTest extends TestCase
             return new MockResponse('', ['http_code' => 503]);
         });
         $logger = new BufferingLogger();
-        $listener = new ProductLifecycleListener($this->synchronousBus($http), $logger);
+        $scheduler = $this->scheduler($this->synchronousBus($http), $logger);
+        $listener = new ProductLifecycleListener(scheduler: $scheduler);
         $product = $this->product(11);
 
         $listener->onFlush($this->args(updates: [$product]));
         $listener->postFlush();
-        $listener->dispatchPending();
+        $scheduler->dispatchPending();
 
         $this->assertSame(3, $calls);
         $errors = array_values(array_filter(
@@ -162,11 +179,12 @@ final class ProductLifecycleListenerTest extends TestCase
                 return new Envelope($message);
             },
         );
-        $listener = new ProductLifecycleListener($bus, new NullLogger());
+        $scheduler = $this->scheduler($bus);
+        $listener = new ProductLifecycleListener(scheduler: $scheduler);
 
         $listener->onFlush($this->args(updates: [$this->product(1), $this->product(2)]));
         $listener->postFlush();
-        $listener->dispatchPending();
+        $scheduler->dispatchPending();
     }
 
     public function testRepeatedChangesOfAProductInOneRequestAreSentOnceAtItsEnd(): void
@@ -205,7 +223,7 @@ final class ProductLifecycleListenerTest extends TestCase
      */
     private function sent(): array
     {
-        $this->listener->dispatchPending();
+        $this->scheduler->dispatchPending();
 
         return $this->dispatched;
     }
@@ -253,6 +271,25 @@ final class ProductLifecycleListenerTest extends TestCase
         $entityManager->method('getUnitOfWork')->willReturn($unitOfWork);
 
         return new OnFlushEventArgs($entityManager);
+    }
+
+    private function scheduler(MessageBusInterface $bus, ?LoggerInterface $logger = null): SyncScheduler
+    {
+        $setting = new Agent001Setting('WEB');
+        $setting->assignAgent('0198a6c2-1b3e-7c11-9d2a-3f4b5c6d7e8f', 'token', true, 'https://shop.test');
+        $setting->setSetupCompleted(true);
+        $settingRepository = $this->createMock(Agent001SettingRepository::class);
+        $settingRepository->method('findWithAgent')->willReturn([$setting]);
+        $connectionRepository = $this->createMock(Agent001ConnectionRepository::class);
+        $connectionRepository->method('apiKey')->willReturn('api-key');
+
+        return new SyncScheduler(
+            messageBus: $bus,
+            settingRepository: $settingRepository,
+            connectionRepository: $connectionRepository,
+            cache: new ArrayAdapter(),
+            logger: $logger ?? new NullLogger(),
+        );
     }
 
     private function synchronousBus(MockHttpClient $http): MessageBusInterface

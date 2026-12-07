@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Agent001\SyliusAiAssistantPlugin\Message\CheckSyncSessionMessage;
+use Agent001\SyliusAiAssistantPlugin\Message\RefreshCatalogMessage;
 use Agent001\SyliusAiAssistantPlugin\Message\SyncCatalogMessage;
 use Agent001\SyliusAiAssistantPlugin\Message\SyncProductMessage;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
@@ -33,6 +34,7 @@ return function (ContainerConfigurator $container): void {
                 SyncCatalogMessage::class => 'agent001_sylius_ai_assistant_test',
                 CheckSyncSessionMessage::class => 'agent001_sylius_ai_assistant_test',
                 SyncProductMessage::class => 'agent001_sylius_ai_assistant_test',
+                RefreshCatalogMessage::class => 'agent001_sylius_ai_assistant_test',
             ],
         ],
         'assets' => [

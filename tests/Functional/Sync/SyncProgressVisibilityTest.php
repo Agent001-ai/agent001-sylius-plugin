@@ -46,7 +46,7 @@ final class SyncProgressVisibilityTest extends FunctionalTestCase
         $channel = $this->createChannel();
         $this->createProducts($channel, Synchronizer::DEFAULT_BATCH_SIZE + 1);
         $this->endRequest();
-        $this->assertCount(Synchronizer::DEFAULT_BATCH_SIZE + 1, $this->takeQueuedMessages());
+        $this->assertSame([], $this->takeQueuedMessages());
 
         $this->connectStore(self::SITE);
         $setting = new Agent001Setting(self::CHANNEL_CODE);

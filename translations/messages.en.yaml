@@ -86,3 +86,11 @@ agent001_sylius_ai_assistant:
         read_stuck: 'Could not continue reading the product catalog. Please try again.'
         product_too_large: 'A product is too large to synchronize. ID: %id%'
         batch_failed: 'Failed to ingest batch #%batch% into Agent001. %error%'
+    payload:
+        promotion: 'Promotion: %price% instead of %regular_price%'
+        named_promotion: 'Promotion %names%: %price% instead of %regular_price%'
+        lowest_price: 'Lowest price in the %days% days before the discount: %price%'
+        weight: 'Weight'
+        width: 'Width'
+        height: 'Height'
+        depth: 'Depth'

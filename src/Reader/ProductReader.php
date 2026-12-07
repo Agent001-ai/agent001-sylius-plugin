@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Agent001\SyliusAiAssistantPlugin\Reader;
 
+use Agent001\SyliusAiAssistantPlugin\Event\Agent001ProductDataEvent;
 use Doctrine\ORM\EntityRepository;
 use Doctrine\ORM\QueryBuilder;
 use Liip\ImagineBundle\Exception\ExceptionInterface as ImagineException;
@@ -17,6 +18,7 @@ use Sylius\Resource\Model\TranslatableInterface;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\Routing\Exception\ExceptionInterface as RoutingException;
 use Symfony\Component\Routing\Generator\UrlGeneratorInterface;
+use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 final class ProductReader implements ProductReaderInterface
 {
@@ -27,6 +29,8 @@ final class ProductReader implements ProductReaderInterface
         private readonly ProductRepositoryInterface $productRepository,
         private readonly UrlGeneratorInterface $urlGenerator,
         private readonly CacheManager $cacheManager,
+        private readonly ?VariantExtrasReader $variantExtrasReader = null,
+        private readonly ?EventDispatcherInterface $eventDispatcher = null,
     ) {
     }
 
@@ -231,6 +235,7 @@ final class ProductReader implements ProductReaderInterface
         $primaryRegularPrice = null;
         $primaryStock = null;
         $primaryStockStatus = 'outofstock';
+        $primaryVariant = null;
 
         /** @var ProductVariantInterface $variant */
         foreach ($product->getVariants() as $variant) {
@@ -255,13 +260,14 @@ final class ProductReader implements ProductReaderInterface
                 $primaryRegularPrice = $variantRegularPrice;
                 $primaryStock = null !== $stockQuantity ? (string) $stockQuantity : null;
                 $primaryStockStatus = 'instock';
+                $primaryVariant = $variant;
             }
 
             if ($product->isSimple()) {
                 continue;
             }
 
-            $variations[] = [
+            $variation = [
                 'id' => (int) $variant->getId(),
                 'title' => (string) ($variant->getName() ?? $variant->getCode()),
                 'sku' => $variant->getCode(),
@@ -272,6 +278,11 @@ final class ProductReader implements ProductReaderInterface
                 'url' => $url,
                 'attributes' => $this->variantAttributes($variant, $locale),
             ];
+            $variations[] = $this->dispatchData(
+                data: $this->withExtras(data: $variation, variant: $variant, channel: $channel, locale: $locale),
+                source: $variant,
+                channel: $channel,
+            );
         }
 
         $data = [
@@ -304,7 +315,60 @@ final class ProductReader implements ProductReaderInterface
             $data['short_description'] = $shortDescription;
         }
 
+        if ($product->isSimple() && null !== $primaryVariant) {
+            $data = $this->withExtras(data: $data, variant: $primaryVariant, channel: $channel, locale: $locale);
+        }
+
+        return $this->dispatchData(data: $data, source: $product, channel: $channel);
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @return array<string, mixed>
+     */
+    private function withExtras(
+        array $data,
+        ProductVariantInterface $variant,
+        ChannelInterface $channel,
+        string $locale,
+    ): array {
+        if (null === $this->variantExtrasReader) {
+            return $data;
+        }
+
+        $discounts = $this->variantExtrasReader->discounts(variant: $variant, channel: $channel, locale: $locale);
+        if (!empty($discounts)) {
+            $data['discounts'] = $discounts;
+        }
+
+        $customFields = $this->variantExtrasReader->customFields(variant: $variant, locale: $locale);
+        if (!empty($customFields)) {
+            $data['custom_fields'] = $customFields;
+        }
+
         return $data;
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     *
+     * @return array<string, mixed>
+     */
+    private function dispatchData(
+        array $data,
+        ProductInterface|ProductVariantInterface $source,
+        ChannelInterface $channel,
+    ): array {
+        if (null === $this->eventDispatcher) {
+            return $data;
+        }
+
+        $event = new Agent001ProductDataEvent(data: $data, source: $source, channel: $channel);
+        $this->eventDispatcher->dispatch($event);
+        $filtered = $event->getData();
+
+        return isset($filtered['id']) ? $filtered : $data;
     }
 
     /**
